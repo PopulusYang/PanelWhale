@@ -2,6 +2,8 @@
 #
 # install.sh — Install DeepSeek API Usage Monitor
 #
+# Supported: Ubuntu 20.04+, Debian, Arch Linux, Manjaro, EndeavourOS
+#
 #   chmod +x install.sh && ./install.sh
 #
 set -euo pipefail
@@ -16,38 +18,57 @@ echo " DeepSeek API Monitor — Installer"
 echo "========================================"
 echo ""
 
-# ---- 1. Detect Ubuntu version ------------------------------------------------
+# ---- 1. Detect OS ------------------------------------------------------------
 if [ -f /etc/os-release ]; then
     . /etc/os-release
-    echo "→ Detected: $NAME $VERSION_ID"
+    echo "→ Detected: $NAME ${VERSION_ID:-}"
 else
     echo "⚠ Could not detect OS; assuming Ubuntu 22.04+"
+    NAME="Ubuntu"
     VERSION_ID="22.04"
 fi
-
-MAJOR_VER="${VERSION_ID%%.*}"
 
 # ---- 2. Install system dependencies ------------------------------------------
 echo ""
 echo "→ Installing system dependencies (sudo may prompt for password) …"
 
-PKGS="python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-notify-0.7 python3-requests python3-yaml"
+case "$ID" in
+    arch|archlinux|endeavouros|manjaro)
+        # Arch Linux and derivatives
+        PKGS="python python-gobject python-cairo gtk3 libnotify python-requests python-yaml libayatana-appindicator"
 
-if [ "$MAJOR_VER" -ge 24 ]; then
-    PKGS="$PKGS gir1.2-ayatanaappindicator3-0.1"
-else
-    PKGS="$PKGS gir1.2-appindicator3-0.1"
-    # GNOME Shell extension for 20.04/22.04
-    if [ "$MAJOR_VER" -le 22 ]; then
-        PKGS="$PKGS gnome-shell-extension-appindicator"
-    fi
-fi
+        if ! command -v pacman >/dev/null 2>&1; then
+            echo "✖ pacman not found — aborting."
+            exit 1
+        fi
 
-sudo apt update -qq
-# shellcheck disable=SC2086
-sudo apt install -y $PKGS
+        sudo pacman -Syu --noconfirm
+        # shellcheck disable=SC2086
+        sudo pacman -S --noconfirm $PKGS
+        echo "✓ Dependencies installed (pacman)."
+        ;;
+    *)
+        # Debian / Ubuntu and derivatives (default)
+        MAJOR_VER="${VERSION_ID%%.*}"
 
-echo "✓ Dependencies installed."
+        PKGS="python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-notify-0.7 python3-requests python3-yaml"
+
+        if [ "${MAJOR_VER:-0}" -ge 24 ]; then
+            PKGS="$PKGS gir1.2-ayatanaappindicator3-0.1"
+        else
+            PKGS="$PKGS gir1.2-appindicator3-0.1"
+            # GNOME Shell extension for 20.04/22.04
+            if [ "${MAJOR_VER:-0}" -le 22 ]; then
+                PKGS="$PKGS gnome-shell-extension-appindicator"
+            fi
+        fi
+
+        sudo apt update -qq
+        # shellcheck disable=SC2086
+        sudo apt install -y $PKGS
+        echo "✓ Dependencies installed (apt)."
+        ;;
+esac
 
 # ---- 3. Copy application files ------------------------------------------------
 echo ""
