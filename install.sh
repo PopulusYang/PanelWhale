@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 #
-# install.sh — Install DeepSeek API Usage Monitor
+# install.sh — Install PanelWhale DeepSeek API Balance Monitor
+#
+# Linux:  GNOME Shell Extension (native panel) or AppIndicator3 (fallback)
+# Windows: Separate .exe installer (see Releases)
 #
 # Supported: Ubuntu 20.04+, Debian, Arch Linux, Manjaro, EndeavourOS
 #
@@ -82,6 +85,56 @@ sudo cp "$(dirname "$0")/systemd/panelwhale.service" "$APP_DIR/"
 sudo chown -R root:root "$APP_DIR"
 sudo chmod -R 755 "$APP_DIR"
 echo "✓ Application files copied."
+
+# ---- 3.5 Install GNOME Shell Extension (GNOME 45+) ----------------------------
+echo ""
+EXT_DIR="${HOME}/.local/share/gnome-shell/extensions/panelwhale@stephenzhang"
+
+# Only install the extension if GNOME Shell is present
+if command -v gnome-shell >/dev/null 2>&1; then
+    SHELL_VER=$(gnome-shell --version 2>/dev/null | grep -oP '\d+' | head -1 || echo "0")
+    echo "→ GNOME Shell version ${SHELL_VER:-unknown} detected — installing extension …"
+
+    mkdir -p "$EXT_DIR"
+    SCRIPT_DIR="$(dirname "$0")"
+
+    if [ -d "${SCRIPT_DIR}/extension" ]; then
+        cp -r "${SCRIPT_DIR}/extension/"* "${EXT_DIR}/"
+
+        # Also copy the DeepSeek icon for the extension to use
+        if [ -f "${SCRIPT_DIR}/monitor/deepseek-color.png" ]; then
+            cp "${SCRIPT_DIR}/monitor/deepseek-color.png" "${EXT_DIR}/"
+        fi
+
+        # Compile GSettings schema
+        if [ -d "${EXT_DIR}/schemas" ]; then
+            if command -v glib-compile-schemas >/dev/null 2>&1; then
+                glib-compile-schemas "${EXT_DIR}/schemas/"
+                echo "  ✓ GSettings schema compiled"
+            fi
+        fi
+
+        echo "✓ GNOME Shell Extension installed to ${EXT_DIR}"
+
+        # Enable the extension (GNOME 45+)
+        if command -v gnome-extensions >/dev/null 2>&1; then
+            gnome-extensions enable panelwhale@stephenzhang 2>/dev/null || true
+            echo "  ✓ Extension enabled"
+            echo "  ℹ The extension automatically starts/stops the backend service"
+            echo "    when enabled/disabled in the Extensions manager."
+        else
+            echo "  ⚠ gnome-extensions not found."
+            echo "  Please enable 'PanelWhale' in the Extensions app,"
+            echo "  or run: gnome-extensions enable panelwhale@stephenzhang"
+        fi
+    else
+        echo "  ⚠ extension/ directory not found — skipping GNOME Extension install"
+        echo "  ℹ AppIndicator3 fallback will be used for the panel indicator"
+    fi
+else
+    echo "→ GNOME Shell not detected — skipping extension install"
+    echo "  (AppIndicator3 fallback will be used for the panel indicator)"
+fi
 
 # ---- 4. User config -----------------------------------------------------------
 echo ""
@@ -215,6 +268,16 @@ fi
 echo ""
 echo "========================================"
 echo " Installation complete!"
+echo ""
+echo " UI mode:"
+if command -v gnome-shell >/dev/null 2>&1 && [ -d "${EXT_DIR}" ]; then
+    echo "   ✓ GNOME Shell Extension (native panel)"
+elif command -v gnome-shell >/dev/null 2>&1; then
+    echo "   ⚠ GNOME detected but extension not installed"
+    echo "   → AppIndicator3 tray fallback"
+else
+    echo "   ℹ AppIndicator3 tray (no GNOME Shell detected)"
+fi
 echo ""
 echo " Manage with:"
 echo "   systemctl --user status panelwhale"

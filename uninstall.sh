@@ -37,6 +37,18 @@ fi
 # ---- 3. Kill any lingering process --------------------------------------------
 pkill -f "python3.*deepseek.*main.py" 2>/dev/null && echo "✓ Process killed." || echo "  No lingering process."
 
+# ---- 3.5 Remove GNOME Shell Extension -----------------------------------------
+EXT_DIR="${HOME}/.local/share/gnome-shell/extensions/panelwhale@stephenzhang"
+if [ -d "$EXT_DIR" ]; then
+    # Disable extension first
+    if command -v gnome-extensions >/dev/null 2>&1; then
+        gnome-extensions disable panelwhale@stephenzhang 2>/dev/null || true
+        echo "  Extension disabled."
+    fi
+    rm -rf "$EXT_DIR"
+    echo "✓ GNOME Shell Extension removed."
+fi
+
 # ---- 4. Remove application ----------------------------------------------------
 if [ -d "$APP_DIR" ]; then
     sudo rm -rf "$APP_DIR"

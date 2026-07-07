@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.panelwhale"
+          path="/org/gnome/shell/extensions/panelwhale/">
+
+    <key name="poll-interval" type="i">
+      <default>3</default>
+      <range min="1" max="30"/>
+      <summary>Status file polling interval (seconds)</summary>
+      <description>
+        How often the extension checks status.json for balance updates.
+        Lower values give faster UI updates but use slightly more CPU.
+      </description>
+    </key>
+
+    <key name="animation-enabled" type="b">
+      <default>true</default>
+      <summary>Enable animations</summary>
+      <description>
+        Whether to animate balance changes (pulse effect) and alert
+        state transitions (smooth color changes).
+      </description>
+    </key>
+
+    <key name="show-usage" type="b">
+      <default>true</default>
+      <summary>Show usage data in menu</summary>
+      <description>
+        Whether to display monthly usage statistics (total cost,
+        per-model token counts, cache hit rates) in the panel menu.
+      </description>
+    </key>
+
+  </schema>
+</schemalist>

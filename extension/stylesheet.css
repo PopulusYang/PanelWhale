@@ -1,0 +1,40 @@
+/**
+ * PanelWhale — panel indicator stylesheet
+ *
+ * GNOME Shell applies this CSS to St widgets that have matching style_class
+ * or style pseudo-class selectors.  Override these in your shell theme for
+ * a personalised look.
+ */
+
+/* ---- Panel button container ---- */
+
+.panelwhale-box {
+    spacing: 4px;
+    padding: 0 6px;
+    background-color: transparent;
+    border-radius: 12px;
+}
+
+/* ---- Balance label ---- */
+
+.panelwhale-label {
+    font-size: 13px;
+    font-weight: 500;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    /* The extension sets color inline for alert state (normal/warning/danger).
+       The theme can override the base size and weight here. */
+}
+
+/* ---- DeepSeek icon ---- */
+
+.panelwhale-icon {
+    padding: 0;
+    margin: 0 2px 0 0;
+}
+
+/* ---- Popup menu items (optional fine-tuning) ---- */
+
+.panelwhale-box:hover .panelwhale-label {
+    /* Slightly brighter text on hover */
+    text-shadow: 0 1px 4px rgba(255, 255, 255, 0.15);
+}

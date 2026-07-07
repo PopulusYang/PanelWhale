@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PanelWhale 顶栏按钮预览</title>
+<style>
+  /* ===== 从 stylesheet.css 同步过来的样式 ===== */
+  .panelwhale-box {
+    display: inline-flex;
+    align-items: center;
+    spacing: 4px;
+    padding: 0 6px;
+    background-color: transparent;
+    border-radius: 12px;
+  }
+  .panelwhale-label {
+    font-size: 13px;
+    font-weight: 500;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    position: relative;
+    z-index: 1;
+  }
+  .panelwhale-icon {
+    padding: 0;
+    margin: 0 2px 0 0;
+    width: 18px;
+    height: 18px;
+    position: relative;
+    z-index: 1;
+  }
+  .panelwhale-box:hover .panelwhale-label {
+    text-shadow: 0 1px 4px rgba(255, 255, 255, 0.15);
+  }
+
+  /* ===== 预览页面布局 ===== */
+  :root {
+    --panel-bg: #1a1a1a;
+    --panel-height: 32px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: #0d0d0d;
+    color: #e0e0e0;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 模拟 GNOME 顶栏 */
+  #mock-panel {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--panel-height);
+    background: var(--panel-bg);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    flex-shrink: 0;
+    position: relative;
+  }
+  #mock-panel::before {
+    content: '模拟 GNOME 顶栏';
+    position: absolute;
+    left: 12px;
+    font-size: 11px;
+    color: #555;
+  }
+
+  /* 控制面板 */
+  #controls {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 16px;
+    align-content: start;
+  }
+
+  .control-group {
+    background: #1a1a1a;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 14px;
+  }
+  .control-group h3 {
+    font-size: 13px;
+    font-weight: 600;
+    color: #aaa;
+    margin-bottom: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .control-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .control-row label {
+    font-size: 12px;
+    color: #999;
+    flex-shrink: 0;
+    margin-right: 10px;
+  }
+  .control-row input,
+  .control-row select {
+    background: #0d0d0d;
+    border: 1px solid #444;
+    color: #e0e0e0;
+    padding: 4px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    width: 140px;
+    font-family: inherit;
+  }
+  .control-row input[type="color"] {
+    width: 40px;
+    height: 26px;
+    padding: 1px;
+    cursor: pointer;
+  }
+  .control-row input[type="range"] {
+    width: 100px;
+    padding: 0;
+  }
+  .control-row .value {
+    font-size: 11px;
+    color: #0ff;
+    min-width: 36px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 状态快捷切换按钮 */
+  #alert-buttons {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  #alert-buttons button {
+    flex: 1;
+    padding: 6px 0;
+    border: 1px solid #444;
+    border-radius: 4px;
+    background: #222;
+    color: #ccc;
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  #alert-buttons button:hover { background: #333; }
+  #alert-buttons button.active { border-color: #0ff; color: #fff; }
+
+  /* CSS 导出区 */
+  #css-output {
+    background: #0a0a0a;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 14px;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    color: #0c0;
+    grid-column: 1 / -1;
+    max-height: 200px;
+    overflow-y: auto;
+  }
+
+  .hint {
+    font-size: 11px;
+    color: #555;
+    margin-top: 4px;
+  }
+</style>
+</head>
+<body>
+
+<!-- 模拟顶栏，里面放按钮 -->
+<div id="mock-panel">
+  <div class="panelwhale-box" id="preview-box">
+    <img class="panelwhale-icon" id="preview-icon" src="deepseek-color.png" alt="">
+    <span class="panelwhale-label" id="preview-label">¥ 12.34</span>
+  </div>
+</div>
+
+<!-- 控制面板 -->
+<div id="controls">
+  <!-- 状态切换 -->
+  <div class="control-group">
+    <h3>🔴 余额状态</h3>
+    <div id="alert-buttons">
+      <button data-alert="normal"  style="color:#fff">Normal</button>
+      <button data-alert="warning" style="color:#ff9800">Warning</button>
+      <button data-alert="danger"  style="color:#e53935">Danger</button>
+      <button data-alert="error"   style="color:#9e9e9e">Error</button>
+    </div>
+    <div class="control-row" style="margin-top:8px">
+      <label>余额文字</label>
+      <input type="text" id="balance-text" value="¥ 12.34" style="width:100px">
+    </div>
+  </div>
+
+  <!-- 顶栏背景 -->
+  <div class="control-group">
+    <h3>🎨 顶栏背景</h3>
+    <div class="control-row">
+      <label>顶栏颜色</label>
+      <input type="color" id="panel-bg-color" value="#1a1a1a">
+    </div>
+    <div class="control-row">
+      <label>顶栏高度</label>
+      <input type="range" id="panel-height" min="24" max="48" value="32">
+      <span class="value" id="panel-height-val">32px</span>
+    </div>
+  </div>
+
+  <!-- .panelwhale-box -->
+  <div class="control-group">
+    <h3>📦 .panelwhale-box</h3>
+    <div class="control-row">
+      <label>padding 左右</label>
+      <input type="range" id="box-padding-x" min="0" max="20" value="6">
+      <span class="value" id="box-padding-x-val">6px</span>
+    </div>
+    <div class="control-row">
+      <label>spacing</label>
+      <input type="range" id="box-spacing" min="0" max="16" value="4">
+      <span class="value" id="box-spacing-val">4px</span>
+    </div>
+  </div>
+
+  <!-- .panelwhale-label -->
+  <div class="control-group">
+    <h3>🔤 .panelwhale-label</h3>
+    <div class="control-row">
+      <label>font-size</label>
+      <input type="range" id="label-size" min="10" max="18" value="13">
+      <span class="value" id="label-size-val">13px</span>
+    </div>
+    <div class="control-row">
+      <label>font-weight</label>
+      <input type="range" id="label-weight" min="300" max="800" step="100" value="500">
+      <span class="value" id="label-weight-val">500</span>
+    </div>
+    <div class="control-row">
+      <label>text-shadow (blur)</label>
+      <input type="range" id="label-shadow-blur" min="0" max="8" step="0.5" value="2">
+      <span class="value" id="label-shadow-blur-val">2px</span>
+    </div>
+    <div class="control-row">
+      <label>text-shadow 透明度</label>
+      <input type="range" id="label-shadow-opacity" min="0" max="100" value="30">
+      <span class="value" id="label-shadow-opacity-val">0.30</span>
+    </div>
+  </div>
+
+  <!-- .panelwhale-icon -->
+  <div class="control-group">
+    <h3>🖼️ .panelwhale-icon</h3>
+    <div class="control-row">
+      <label>图标大小</label>
+      <input type="range" id="icon-size" min="12" max="28" value="18">
+      <span class="value" id="icon-size-val">18px</span>
+    </div>
+    <div class="control-row">
+      <label>右边距</label>
+      <input type="range" id="icon-margin-right" min="0" max="10" value="2">
+      <span class="value" id="icon-margin-right-val">2px</span>
+    </div>
+  </div>
+
+  <!-- hover -->
+  <div class="control-group">
+    <h3>✨ hover 效果</h3>
+    <div class="control-row">
+      <label>阴影 blur</label>
+      <input type="range" id="hover-shadow-blur" min="0" max="12" step="0.5" value="4">
+      <span class="value" id="hover-shadow-blur-val">4px</span>
+    </div>
+    <div class="control-row">
+      <label>阴影透明度</label>
+      <input type="range" id="hover-shadow-opacity" min="0" max="50" value="15">
+      <span class="value" id="hover-shadow-opacity-val">0.15</span>
+    </div>
+  </div>
+
+  <!-- 导出的 CSS -->
+  <div id="css-output"></div>
+  <div class="hint" style="grid-column:1/-1;text-align:center">
+    调好样式 → 复制上方 CSS → 粘贴到 extension/stylesheet.css
+  </div>
+</div>
+
+<script>
+  const $ = (s) => document.querySelector(s);
+  const box = $('#preview-box');
+  const label = $('#preview-label');
+  const icon = $('#preview-icon');
+  const panel = $('#mock-panel');
+  const output = $('#css-output');
+
+  const ALERT_COLORS = {
+    normal:  '#ffffff',
+    warning: '#ff9800',
+    danger:  '#e53935',
+    error:   '#9e9e9e',
+  };
+
+  // ---- 当前值 ----
+  let state = {
+    alert: 'normal',
+    balanceText: '¥ 12.34',
+    panelBg: '#1a1a1a',
+    panelHeight: 32,
+    // box
+    boxPaddingX: 6,
+    boxSpacing: 4,
+    boxRadius: 12,
+    // label
+    labelSize: 13,
+    labelWeight: 500,
+    labelShadowBlur: 2,
+    labelShadowOpacity: 0.3,
+    // icon
+    iconSize: 18,
+    iconMarginRight: 2,
+    // hover
+    hoverShadowBlur: 4,
+    hoverShadowOpacity: 0.15,
+  };
+
+  function hexToRgb(hex) {
+    const r = parseInt(hex.slice(1,3), 16);
+    const g = parseInt(hex.slice(3,5), 16);
+    const b = parseInt(hex.slice(5,7), 16);
+    return `${r}, ${g}, ${b}`;
+  }
+
+  function apply() {
+    const s = state;
+    // 顶栏
+    panel.style.setProperty('--panel-bg', s.panelBg);
+    panel.style.setProperty('--panel-height', s.panelHeight + 'px');
+
+    // box
+    box.style.paddingLeft = s.boxPaddingX + 'px';
+    box.style.paddingRight = s.boxPaddingX + 'px';
+    box.style.gap = s.boxSpacing + 'px';
+    box.style.borderRadius = s.boxRadius + 'px';
+
+    // label
+    label.style.fontSize = s.labelSize + 'px';
+    label.style.fontWeight = s.labelWeight;
+    label.style.textShadow = `0 1px ${s.labelShadowBlur}px rgba(0,0,0,${s.labelShadowOpacity})`;
+    label.style.color = ALERT_COLORS[s.alert];
+    label.textContent = s.balanceText;
+
+    // icon
+    icon.style.width = s.iconSize + 'px';
+    icon.style.height = s.iconSize + 'px';
+    icon.style.marginRight = s.iconMarginRight + 'px';
+
+    updateHoverStyle();
+    updateCSSOutput();
+  }
+
+  function updateHoverStyle() {
+    let styleTag = document.getElementById('hover-dynamic-style');
+    if (!styleTag) {
+      styleTag = document.createElement('style');
+      styleTag.id = 'hover-dynamic-style';
+      document.head.appendChild(styleTag);
+    }
+    styleTag.textContent = `.panelwhale-box:hover .panelwhale-label { text-shadow: 0 1px ${state.hoverShadowBlur}px rgba(255,255,255,${state.hoverShadowOpacity}); }`;
+  }
+
+  function updateCSSOutput() {
+    const s = state;
+    const css = `/* PanelWhale stylesheet — 从预览导出 */
+
+.panelwhale-box {
+    spacing: ${s.boxSpacing}px;
+    padding: 0 ${s.boxPaddingX}px;
+    border-radius: ${s.boxRadius}px;
+    background-color: transparent;
+}
+
+.panelwhale-label {
+    font-size: ${s.labelSize}px;
+    font-weight: ${s.labelWeight};
+    text-shadow: 0 1px ${s.labelShadowBlur}px rgba(0, 0, 0, ${s.labelShadowOpacity.toFixed(2)});
+}
+
+.panelwhale-icon {
+    padding: 0;
+    margin: 0 ${s.iconMarginRight}px 0 0;
+    width: ${s.iconSize}px;
+    height: ${s.iconSize}px;
+}
+
+.panelwhale-box:hover .panelwhale-label {
+    text-shadow: 0 1px ${s.hoverShadowBlur}px rgba(255, 255, 255, ${s.hoverShadowOpacity.toFixed(2)});
+}`;
+    output.textContent = css;
+  }
+
+  // ── 事件绑定 ──
+
+  // 状态按钮
+  $('#alert-buttons').addEventListener('click', (e) => {
+    if (e.target.tagName === 'BUTTON') {
+      state.alert = e.target.dataset.alert;
+      document.querySelectorAll('#alert-buttons button').forEach(b => b.classList.remove('active'));
+      e.target.classList.add('active');
+      apply();
+    }
+  });
+  document.querySelector('#alert-buttons button[data-alert="normal"]').classList.add('active');
+
+  // 余额文字
+  $('#balance-text').addEventListener('input', (e) => { state.balanceText = e.target.value; apply(); });
+
+  // 顶栏
+  $('#panel-bg-color').addEventListener('input', (e) => { state.panelBg = e.target.value; apply(); });
+  bindRange('panel-height', 'panelHeight', 'panel-height-val', 'px');
+
+  // box
+  bindRange('box-padding-x', 'boxPaddingX', 'box-padding-x-val', 'px');
+  bindRange('box-spacing', 'boxSpacing', 'box-spacing-val', 'px');
+  bindRange('box-radius', 'boxRadius', 'box-radius-val', 'px');
+
+  // label
+  bindRange('label-size', 'labelSize', 'label-size-val', 'px');
+  bindRange('label-weight', 'labelWeight', 'label-weight-val', '');
+  bindRangeFloat('label-shadow-blur', 'labelShadowBlur', 'label-shadow-blur-val', 'px', 0.5);
+  bindRangeFloat('label-shadow-opacity', 'labelShadowOpacity', 'label-shadow-opacity-val', '', 1, 100);
+
+  // icon
+  bindRange('icon-size', 'iconSize', 'icon-size-val', 'px');
+  bindRange('icon-margin-right', 'iconMarginRight', 'icon-margin-right-val', 'px');
+
+  // hover
+  bindRangeFloat('hover-shadow-blur', 'hoverShadowBlur', 'hover-shadow-blur-val', 'px', 0.5);
+  bindRangeFloat('hover-shadow-opacity', 'hoverShadowOpacity', 'hover-shadow-opacity-val', '', 1, 100);
+
+  function bindRange(inputId, stateKey, valueId, unit) {
+    const input = $('#' + inputId);
+    const valueEl = $('#' + valueId);
+    input.addEventListener('input', () => {
+      state[stateKey] = parseInt(input.value);
+      valueEl.textContent = input.value + unit;
+      apply();
+    });
+    valueEl.textContent = input.value + unit;
+  }
+
+  function bindRangeFloat(inputId, stateKey, valueId, unit, step, divisor) {
+    const input = $('#' + inputId);
+    const valueEl = $('#' + valueId);
+    input.addEventListener('input', () => {
+      state[stateKey] = parseFloat(input.value) / (divisor || 1);
+      valueEl.textContent = (parseFloat(input.value) / (divisor || 1)).toFixed(step >= 1 ? 0 : 2) + unit;
+      apply();
+    });
+    valueEl.textContent = (parseFloat(input.value) / (divisor || 1)).toFixed(step >= 1 ? 0 : 2) + unit;
+  }
+
+  // 初始应用
+  apply();
+</script>
+</body>
+</html>

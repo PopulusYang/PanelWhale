@@ -1,0 +1,10 @@
+{
+  "name": "PanelWhale",
+  "description": "DeepSeek API Balance Monitor — Shows your DeepSeek API balance with animated panel indicator",
+  "uuid": "panelwhale@stephenzhang",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/StephenZhang/PanelWhale",
+  "version": 4,
+  "session-modes": ["user", "unlock-dialog"],
+  "settings-schema": "org.gnome.shell.extensions.panelwhale"
+}

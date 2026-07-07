@@ -101,6 +101,9 @@ class SettingsWindow(Gtk.Window):
 
         self.show_all()
 
+        # Populate status labels with cached data (or live API) on open
+        self._refresh_status()
+
     # ------------------------------------------------------------------
     # API Key
     # ------------------------------------------------------------------
@@ -305,6 +308,85 @@ class SettingsWindow(Gtk.Window):
         vbox.pack_start(self._status_usage, False, False, 0)
 
     # ------------------------------------------------------------------
+    # Status refresh
+    # ------------------------------------------------------------------
+
+    def _refresh_status(self) -> None:
+        """Populate the status labels with data from the status bridge file,
+        falling back to live API calls if the bridge file is unavailable."""
+        # 1. Try the status bridge file first (fast, always up-to-date when
+        #    the backend is running).
+        try:
+            import json
+            data_root = get_data_root()
+            status_path = os.path.join(data_root, "status.json")
+            with open(status_path, "r") as f:
+                data = json.load(f)
+
+            balance = data.get("balance", {})
+            total = balance.get("total")
+            symbol = balance.get("symbol", "¥")
+            if total is not None:
+                self._status_balance.set_markup(
+                    f'<span foreground="#1a73e8">✅ Balance: {symbol}{total:.2f}</span>'
+                )
+            else:
+                self._status_balance.set_markup(
+                    '<span foreground="#888">⚠ No balance data</span>'
+                )
+
+            usage = data.get("usage")
+            if usage:
+                total_cost = usage.get("total_cost", 0)
+                sym = _currency_symbol()
+                self._status_usage.set_markup(
+                    f'<span foreground="#00897b">✅ Usage: {sym}{total_cost:.2f} MTD</span>'
+                )
+            else:
+                self._status_usage.set_markup(
+                    '<span foreground="#888">⚠ No usage token configured</span>'
+                )
+            return
+        except (FileNotFoundError, json.JSONDecodeError, KeyError):
+            pass
+
+        # 2. Fallback: live API calls via the objects passed to __init__
+        if self._api:
+            try:
+                balance = self._api.get_balance()
+                sym = balance.symbol
+                self._status_balance.set_markup(
+                    f'<span foreground="#1a73e8">✅ Balance: {sym}{balance.total_balance:.2f}</span>'
+                )
+            except Exception:
+                self._status_balance.set_markup(
+                    '<span foreground="#888">⚠ Could not fetch balance</span>'
+                )
+        else:
+            self._status_balance.set_markup(
+                '<span foreground="#888">⚠ No API key configured</span>'
+            )
+
+        if self._usage_api:
+            try:
+                from datetime import datetime
+                monthly = self._usage_api.get_monthly_usage(
+                    datetime.now().month, datetime.now().year
+                )
+                sym = _currency_symbol()
+                self._status_usage.set_markup(
+                    f'<span foreground="#00897b">✅ Usage: {sym}{monthly.total_cost:.2f} MTD</span>'
+                )
+            except Exception:
+                self._status_usage.set_markup(
+                    '<span foreground="#888">⚠ Could not fetch usage</span>'
+                )
+        else:
+            self._status_usage.set_markup(
+                '<span foreground="#888">⚠ No usage token configured</span>'
+            )
+
+    # ------------------------------------------------------------------
     # Buttons
     # ------------------------------------------------------------------
 
@@ -479,3 +561,26 @@ def _currency_symbol() -> str:
         return mapping.get(code, code)
     except FileNotFoundError:
         return "¥"
+
+
+# ------------------------------------------------------------------
+# Standalone entry point (launched by GNOME Shell Extension)
+# ------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import sys
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    from monitor.config import load_config
+
+    cfg = load_config()
+    api = DeepSeekAPI(cfg.api_key) if cfg.api_key else None
+    usage_api = UsageAPI(cfg.usage_token) if cfg.usage_token else None
+
+    def _on_saved(new_cfg):
+        Gtk.main_quit()
+
+    win = SettingsWindow(cfg, api, usage_api, on_saved=_on_saved)
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()
