@@ -2,6 +2,7 @@ import os
 import time
 import logging
 import signal
+import threading
 from typing import Optional
 
 import gi
@@ -57,6 +58,8 @@ class BalanceIndicator:
         self._settings_window = None  # track the settings Gtk.Window
         self._balance_timer_id: int = 0
         self._usage_timer_id: int = 0
+        self._balance_poll_in_flight = False
+        self._usage_poll_in_flight = False
 
         Notify.init("panelwhale")
 
@@ -335,6 +338,10 @@ class BalanceIndicator:
 
     def _on_open_panel(self, _widget) -> None:
         """Generate and open the control panel in the default browser."""
+        threading.Thread(target=self._open_panel_worker, daemon=True).start()
+
+    def _open_panel_worker(self) -> None:
+        """Worker thread: generate the panel HTML, then open the browser."""
         import subprocess
         import logging
         log = logging.getLogger(__name__)
@@ -344,10 +351,11 @@ class BalanceIndicator:
             )
         except Exception:
             log.exception("Failed to generate control panel")
-            self._notify(
+            GLib.idle_add(
+                self._notify,
                 "Panel Error",
                 "Failed to generate control panel. Check the logs for details.",
-                urgency=2,
+                2,
             )
             return
         # Try browsers explicitly — xdg-open may honor a misconfigured
@@ -369,16 +377,40 @@ class BalanceIndicator:
         subprocess.Popen(["xdg-open", path], start_new_session=True)
 
     def _do_poll(self) -> None:
+        """Kick off a background balance poll (never blocks the GTK main loop)."""
+        if self._shutting_down:
+            return
+        if self._balance_poll_in_flight:
+            log.debug("Skipping balance poll — previous poll still in flight")
+            return
+        self._balance_poll_in_flight = True
+        threading.Thread(target=self._do_poll_worker, daemon=True).start()
+
+    def _do_poll_worker(self) -> None:
+        """Perform the actual HTTP call in a worker thread, then hand the
+        result back to the main thread via GLib.idle_add."""
         try:
+            if self._shutting_down:
+                return
             balance = self._api.get_balance()
         except APIError as e:
             log.warning("API poll failed: %s", e)
-            self._set_label(LABEL_ERROR + " No Connection")
-            self._menuitem_updated.set_label("Last update: Failed")
+            GLib.idle_add(self._on_poll_error, str(e))
             return
 
         self._store.add(balance)
+        GLib.idle_add(self._on_poll_success, balance)
+
+    def _on_poll_success(self, balance: BalanceInfo) -> None:
+        """Main-thread callback after a successful API poll."""
+        self._balance_poll_in_flight = False
         self._update_ui(balance)
+
+    def _on_poll_error(self, err_msg: str) -> None:
+        """Main-thread callback after a failed API poll."""
+        self._balance_poll_in_flight = False
+        self._set_label(LABEL_ERROR + " No Connection")
+        self._menuitem_updated.set_label("Last update: Failed")
 
     # ------------------------------------------------------------------
     # Usage polling
@@ -391,30 +423,44 @@ class BalanceIndicator:
         return True
 
     def _do_usage_poll(self) -> None:
-        """Fetch monthly usage and update the menu section."""
+        """Kick off a background usage-data poll."""
+        if self._shutting_down or self._usage_api is None:
+            return
+        if self._usage_poll_in_flight:
+            log.debug("Skipping usage poll — previous poll still in flight")
+            return
+        self._usage_poll_in_flight = True
+        threading.Thread(target=self._do_usage_poll_worker, daemon=True).start()
+
+    def _do_usage_poll_worker(self) -> None:
+        """Fetch monthly usage in a worker thread, then update UI on main thread."""
         from datetime import datetime
         from monitor.usage_api import UsageAPIError
         from monitor.usage_cache import save_usage, load_usage
 
         try:
+            if self._shutting_down:
+                return
             now = datetime.now()
             usage = self._usage_api.get_monthly_usage(now.month, now.year)
             save_usage(usage)
-            self._update_usage_menu(usage)
+            GLib.idle_add(self._update_usage_menu, usage)
             log.debug("Usage poll succeeded — MTD cost: ¥%.2f", usage.total_cost)
         except UsageAPIError as e:
             log.warning("Usage poll failed: %s", e)
             # Fall back to cached data
             cached = load_usage()
             if cached:
-                self._update_usage_menu(cached)
+                GLib.idle_add(self._update_usage_menu, cached)
                 log.debug("Using cached usage data (%.1fh old)",
                           getattr(cached, '_age', 0))
+        finally:
+            self._usage_poll_in_flight = False
 
     def _update_usage_menu(self, usage) -> None:
         """Refresh the Usage This Month menu items from a MonthlyUsage."""
-        from monitor.store import _load_currency_symbol
-        sym = _load_currency_symbol()
+        from monitor.currency import load_currency_symbol
+        sym = load_currency_symbol()
 
         self._menuitem_usage_total.set_label(
             f"  Total Cost: {sym}{usage.total_cost:.2f}"

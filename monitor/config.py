@@ -1,8 +1,11 @@
 import os
 import sys
+import logging
 import yaml
 from dataclasses import dataclass
 from typing import Optional
+
+log = logging.getLogger(__name__)
 
 
 def get_data_root() -> str:
@@ -50,8 +53,14 @@ def load_config(config_path: Optional[str] = None) -> Config:
     paths = [config_path] if config_path else _search_config_files()
     for p in paths:
         if p and os.path.isfile(p):
-            with open(p, "r") as f:
-                cfg_data = yaml.safe_load(f) or {}
+            try:
+                with open(p, "r") as f:
+                    cfg_data = yaml.safe_load(f) or {}
+            except yaml.YAMLError as e:
+                log.error("Failed to parse config file %s: %s", p, e)
+                print(f"Warning: Config file {p} is malformed: {e}", file=sys.stderr)
+                # Continue with env vars / defaults instead of crashing —
+                # the user may have valid credentials in the environment.
             break
 
     # API key: env var overrides file

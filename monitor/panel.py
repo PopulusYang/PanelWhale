@@ -14,6 +14,7 @@ from monitor.config import Config, get_data_root
 from monitor.api import DeepSeekAPI, APIError, BalanceInfo
 from monitor.store import BalanceStore
 from monitor.report import DailySummaryStore
+from monitor.currency import CURRENCY_MAP
 
 log = logging.getLogger(__name__)
 
@@ -22,9 +23,6 @@ _PANEL_DIR = os.path.join(_DATA_ROOT, "panel")
 _LOCAL_TZ = datetime.now(timezone.utc).astimezone().tzinfo
 
 _TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "panel_template.html")
-
-# Currency mapping
-_CURRENCY_MAP = {"CNY": "¥", "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
 
 
 def generate_control_panel(
@@ -50,7 +48,7 @@ def generate_control_panel(
     has_usage = usage is not None
 
     # 4. Currency symbol -----------------------------------------------
-    sym = _CURRENCY_MAP.get(
+    sym = CURRENCY_MAP.get(
         balance.currency if balance else "CNY", "¥"
     )
 

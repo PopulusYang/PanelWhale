@@ -19,6 +19,7 @@ import signal
 import argparse
 import logging
 import time
+import threading
 from datetime import datetime
 
 # Ensure the package is importable when run directly
@@ -49,7 +50,13 @@ def _run_backend_only(config, api, store, usage_api) -> None:
     from gi.repository import GLib
 
     loop = GLib.MainLoop()
-    state = {"shutting_down": False, "last_balance": None, "last_alert": None}
+    state = {
+        "shutting_down": False,
+        "last_balance": None,
+        "last_alert": None,
+        "balance_poll_in_flight": False,
+        "usage_poll_in_flight": False,
+    }
 
     # Write PID file so the extension can send signals for refresh
     _pid_file = os.path.join(get_data_root(), "daemon.pid")
@@ -72,12 +79,26 @@ def _run_backend_only(config, api, store, usage_api) -> None:
     _write_pid()
 
     # ---- Polling callbacks ----
+    # The GLib timer callbacks themselves return immediately after
+    # dispatching the real work to a daemon thread.  This keeps the
+    # GLib main loop responsive even when the API is slow to respond.
 
     def poll_balance() -> bool:
         """Periodic balance poll — returns True to keep the timer alive."""
         if state["shutting_down"]:
             return False
+        if state["balance_poll_in_flight"]:
+            log.debug("Skipping balance poll — previous poll still in flight")
+            return True
+        state["balance_poll_in_flight"] = True
+        threading.Thread(target=_do_poll_balance, daemon=True).start()
+        return True
+
+    def _do_poll_balance() -> None:
+        """Background worker: fetch balance and write status files."""
         try:
+            if state["shutting_down"]:
+                return
             balance = api.get_balance()
             store.add(balance)
 
@@ -106,7 +127,7 @@ def _run_backend_only(config, api, store, usage_api) -> None:
             )
             write_simple_status(f"{balance.symbol}{total:.2f}", alert_state)
 
-            # Alert notification via stdout (extension could poll this too)
+            # Alert notification via stdout
             if alert_state != state["last_alert"] and alert_state in ("warning", "danger"):
                 sym = balance.symbol
                 if alert_state == "danger":
@@ -119,42 +140,38 @@ def _run_backend_only(config, api, store, usage_api) -> None:
         except APIError as e:
             log.warning("Backend poll failed: %s", e)
             write_simple_status("No Connection", "error")
-
-        return True  # keep the GLib timer
+        finally:
+            state["balance_poll_in_flight"] = False
 
     def poll_usage() -> bool:
-        """Periodic usage-data poll."""
+        """Periodic usage-data poll — dispatches to a thread."""
         if state["shutting_down"] or usage_api is None:
             return False
+        if state["usage_poll_in_flight"]:
+            log.debug("Skipping usage poll — previous poll still in flight")
+            return True
+        state["usage_poll_in_flight"] = True
+        threading.Thread(target=_do_poll_usage, daemon=True).start()
+        return True
+
+    def _do_poll_usage() -> None:
+        """Background worker: fetch usage data and re-write status."""
         from monitor.usage_api import UsageAPIError
         from monitor.usage_cache import save_usage, load_usage
 
         try:
-            now = datetime.now()
-            usage = usage_api.get_monthly_usage(now.month, now.year)
-            save_usage(usage)
-            # Build usage bridge data
-            usage_bridge = {
-                "total_cost": usage.total_cost,
-                "models": {},
-            }
-            for key, m in usage.models.items():
-                usage_bridge["models"][key] = {
-                    "display_name": m.display_name,
-                    "total_tokens": m.total_tokens,
-                    "cache_hit_rate": round(m.cache_hit_rate, 4),
-                    "total_cost": round(m.total_cost, 6),
-                }
-            state["usage_bridge"] = usage_bridge
-        except UsageAPIError as e:
-            log.warning("Backend usage poll failed: %s", e)
-            cached = load_usage()
-            if cached:
+            try:
+                if state["shutting_down"]:
+                    return
+                now = datetime.now()
+                usage = usage_api.get_monthly_usage(now.month, now.year)
+                save_usage(usage)
+                # Build usage bridge data
                 usage_bridge = {
-                    "total_cost": cached.total_cost,
+                    "total_cost": usage.total_cost,
                     "models": {},
                 }
-                for key, m in cached.models.items():
+                for key, m in usage.models.items():
                     usage_bridge["models"][key] = {
                         "display_name": m.display_name,
                         "total_tokens": m.total_tokens,
@@ -162,10 +179,27 @@ def _run_backend_only(config, api, store, usage_api) -> None:
                         "total_cost": round(m.total_cost, 6),
                     }
                 state["usage_bridge"] = usage_bridge
+            except UsageAPIError as e:
+                log.warning("Backend usage poll failed: %s", e)
+                cached = load_usage()
+                if cached:
+                    usage_bridge = {
+                        "total_cost": cached.total_cost,
+                        "models": {},
+                    }
+                    for key, m in cached.models.items():
+                        usage_bridge["models"][key] = {
+                            "display_name": m.display_name,
+                            "total_tokens": m.total_tokens,
+                            "cache_hit_rate": round(m.cache_hit_rate, 4),
+                            "total_cost": round(m.total_cost, 6),
+                        }
+                    state["usage_bridge"] = usage_bridge
 
-        # Trigger a status re-write so the extension sees the latest usage
-        _rewrite_status()
-        return True
+            # Trigger a status re-write so the extension sees the latest usage
+            _rewrite_status()
+        finally:
+            state["usage_poll_in_flight"] = False
 
     def _rewrite_status() -> None:
         """Re-write status.json with the latest cached data (usage, etc.)."""
@@ -181,8 +215,8 @@ def _run_backend_only(config, api, store, usage_api) -> None:
             alert_state = "danger"
         try:
             sym = balance_sym = "¥"
-            from monitor.store import _load_currency_symbol
-            sym = _load_currency_symbol()
+            from monitor.currency import load_currency_symbol
+            sym = load_currency_symbol()
             balance_sym = sym
         except Exception:
             pass
@@ -232,16 +266,16 @@ def _run_backend_only(config, api, store, usage_api) -> None:
 
     # ---- Start ----
 
-    # Initial balance poll (immediate, before the timer starts)
+    # Initial poll: dispatch immediately (in background) so the status
+    # files are populated without blocking the main loop.
     poll_balance()
-
     balance_timer = GLib.timeout_add_seconds(
         config.poll_interval_seconds, poll_balance
     )
 
     usage_timer = 0
     if usage_api is not None:
-        poll_usage()  # immediate
+        poll_usage()  # immediate (background)
         usage_timer = GLib.timeout_add_seconds(
             config.usage_poll_interval_seconds, poll_usage
         )

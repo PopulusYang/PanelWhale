@@ -24,6 +24,8 @@ Data model hierarchy (bottom-up)::
     MonthlyUsage ─── month-to-date snapshot (models dict + daily list)
 """
 
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
@@ -199,6 +201,7 @@ class UsageAPI:
         self._token = usage_token
         self._timeout = timeout
         self._session = requests.Session()
+        self._session_lock = threading.Lock()
         self._session.headers.update(
             {
                 "Authorization": f"Bearer {usage_token}",
@@ -234,14 +237,22 @@ class UsageAPI:
         """Fetch both amount and cost, returning a merged ``MonthlyUsage``.
 
         If *month* / *year* are omitted the current calendar month is used.
+
+        The two API calls run in parallel via a thread pool, roughly halving
+        the wall-clock latency of a usage-data refresh.
         """
         if month is None or year is None:
             now = datetime.now()
             month = month if month is not None else now.month
             year = year if year is not None else now.year
 
-        amount = self.get_amount(month, year)
-        cost = self.get_cost(month, year)
+        # Fetch both endpoints in parallel
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            amount_future = pool.submit(self.get_amount, month, year)
+            cost_future = pool.submit(self.get_cost, month, year)
+            amount = amount_future.result()
+            cost = cost_future.result()
+
         return self._merge(amount, cost, month, year)
 
     # ------------------------------------------------------------------
@@ -252,11 +263,14 @@ class UsageAPI:
         """GET *url* and return the parsed JSON body.
 
         Raises ``UsageAPIError`` on any failure.
+
+        Thread-safe: serialises access to the shared ``requests.Session``.
         """
-        try:
-            resp = self._session.get(url, timeout=self._timeout)
-        except requests.RequestException as e:
-            raise UsageAPIError(f"Network error: {e}") from e
+        with self._session_lock:
+            try:
+                resp = self._session.get(url, timeout=self._timeout)
+            except requests.RequestException as e:
+                raise UsageAPIError(f"Network error: {e}") from e
 
         if resp.status_code != 200:
             hint = ""

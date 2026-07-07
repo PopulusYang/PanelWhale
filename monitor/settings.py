@@ -8,6 +8,7 @@ and the result is shown inline.
 import os
 import subprocess
 import logging
+import threading
 from typing import Optional, Callable
 
 import gi
@@ -17,6 +18,7 @@ from gi.repository import Gtk, GLib
 from monitor.config import Config, save_config, get_data_root
 from monitor.api import DeepSeekAPI, APIError, BalanceInfo
 from monitor.usage_api import UsageAPI, UsageAPIError, MonthlyUsage
+from monitor.currency import load_currency_symbol
 
 log = logging.getLogger(__name__)
 
@@ -253,17 +255,19 @@ class SettingsWindow(Gtk.Window):
         self._autostart_check = Gtk.CheckButton(
             label="Start PanelWhale on login"
         )
-        enabled = self._autostart_is_enabled()
-        self._autostart_check.set_active(enabled)
-        if not self._systemctl_available():
-            self._autostart_check.set_sensitive(False)
-            self._autostart_check.set_tooltip_text(
-                "systemctl not available — cannot manage autostart"
-            )
+        # Default to unchecked while we probe systemd in the background
+        self._autostart_check.set_active(False)
+        self._autostart_check.set_sensitive(False)
+        self._autostart_check.set_tooltip_text("Checking systemd…")
         frame.add(self._autostart_check)
 
-    @staticmethod
-    def _systemctl_available() -> bool:
+        # Probe systemctl availability and current state in a background
+        # thread so the settings window opens instantly.
+        threading.Thread(target=self._autostart_probe_worker, daemon=True).start()
+
+    def _autostart_probe_worker(self) -> None:
+        """Background thread: check systemctl availability and current state."""
+        # Check if systemctl is available
         try:
             subprocess.run(
                 ["which", "systemctl"],
@@ -271,22 +275,44 @@ class SettingsWindow(Gtk.Window):
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
-            return True
+            systemctl_ok = True
         except subprocess.CalledProcessError:
-            return False
+            systemctl_ok = False
 
-    @staticmethod
-    def _autostart_is_enabled() -> bool:
-        try:
-            result = subprocess.run(
-                ["systemctl", "--user", "is-enabled", "panelwhale.service"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
+        enabled = False
+        if systemctl_ok:
+            try:
+                result = subprocess.run(
+                    ["systemctl", "--user", "is-enabled", "panelwhale.service"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+                enabled = result.returncode == 0
+            except Exception:
+                pass
+
+        # Update the checkbox on the main thread.  If the GTK main loop
+        # hasn't started yet (race during window construction), retry
+        # with a short timeout.
+        if not GLib.idle_add(self._autostart_probe_done, systemctl_ok, enabled):
+            GLib.timeout_add(
+                200,
+                lambda s=systemctl_ok, e=enabled: (
+                    self._autostart_probe_done(s, e) or False
+                ),
             )
-            return result.returncode == 0
-        except Exception:
-            return False
+
+    def _autostart_probe_done(self, systemctl_ok: bool, enabled: bool) -> None:
+        """Main-thread callback: update the autostart checkbox."""
+        self._autostart_check.set_active(enabled)
+        self._autostart_check.set_sensitive(systemctl_ok)
+        if not systemctl_ok:
+            self._autostart_check.set_tooltip_text(
+                "systemctl not available — cannot manage autostart"
+            )
+        else:
+            self._autostart_check.set_tooltip_text("")
 
     # ------------------------------------------------------------------
     # Status
@@ -338,7 +364,7 @@ class SettingsWindow(Gtk.Window):
             usage = data.get("usage")
             if usage:
                 total_cost = usage.get("total_cost", 0)
-                sym = _currency_symbol()
+                sym = load_currency_symbol()
                 self._status_usage.set_markup(
                     f'<span foreground="#00897b">✅ Usage: {sym}{total_cost:.2f} MTD</span>'
                 )
@@ -350,41 +376,54 @@ class SettingsWindow(Gtk.Window):
         except (FileNotFoundError, json.JSONDecodeError, KeyError):
             pass
 
-        # 2. Fallback: live API calls via the objects passed to __init__
+        # 2. Fallback: live API calls in background threads.
+        #    Show a "checking" placeholder while we wait.
         if self._api:
-            try:
-                balance = self._api.get_balance()
-                sym = balance.symbol
-                self._status_balance.set_markup(
-                    f'<span foreground="#1a73e8">✅ Balance: {sym}{balance.total_balance:.2f}</span>'
-                )
-            except Exception:
-                self._status_balance.set_markup(
-                    '<span foreground="#888">⚠ Could not fetch balance</span>'
-                )
+            self._status_balance.set_markup(
+                '<span foreground="#888">⏳ Fetching balance…</span>'
+            )
+            threading.Thread(target=self._refresh_balance_worker, daemon=True).start()
         else:
             self._status_balance.set_markup(
                 '<span foreground="#888">⚠ No API key configured</span>'
             )
 
         if self._usage_api:
-            try:
-                from datetime import datetime
-                monthly = self._usage_api.get_monthly_usage(
-                    datetime.now().month, datetime.now().year
-                )
-                sym = _currency_symbol()
-                self._status_usage.set_markup(
-                    f'<span foreground="#00897b">✅ Usage: {sym}{monthly.total_cost:.2f} MTD</span>'
-                )
-            except Exception:
-                self._status_usage.set_markup(
-                    '<span foreground="#888">⚠ Could not fetch usage</span>'
-                )
+            self._status_usage.set_markup(
+                '<span foreground="#888">⏳ Fetching usage…</span>'
+            )
+            threading.Thread(target=self._refresh_usage_worker, daemon=True).start()
         else:
             self._status_usage.set_markup(
                 '<span foreground="#888">⚠ No usage token configured</span>'
             )
+
+    def _refresh_balance_worker(self) -> None:
+        """Background thread: fetch balance for the status section."""
+        try:
+            balance = self._api.get_balance()
+            sym = balance.symbol
+            markup = (
+                f'<span foreground="#1a73e8">✅ Balance: {sym}{balance.total_balance:.2f}</span>'
+            )
+        except Exception:
+            markup = '<span foreground="#888">⚠ Could not fetch balance</span>'
+        GLib.idle_add(self._status_balance.set_markup, markup)
+
+    def _refresh_usage_worker(self) -> None:
+        """Background thread: fetch usage data for the status section."""
+        try:
+            from datetime import datetime
+            monthly = self._usage_api.get_monthly_usage(
+                datetime.now().month, datetime.now().year
+            )
+            sym = load_currency_symbol()
+            markup = (
+                f'<span foreground="#00897b">✅ Usage: {sym}{monthly.total_cost:.2f} MTD</span>'
+            )
+        except Exception:
+            markup = '<span foreground="#888">⚠ Could not fetch usage</span>'
+        GLib.idle_add(self._status_usage.set_markup, markup)
 
     # ------------------------------------------------------------------
     # Buttons
@@ -470,9 +509,15 @@ class SettingsWindow(Gtk.Window):
         )
 
     def _apply_autostart(self) -> None:
-        """Enable or disable the systemd user service based on the checkbox."""
+        """Enable or disable the systemd user service in a background thread."""
         want_enable = self._autostart_check.get_active()
         action = "enable" if want_enable else "disable"
+        threading.Thread(
+            target=self._autostart_worker, args=(action,), daemon=True
+        ).start()
+
+    def _autostart_worker(self, action: str) -> None:
+        """Background thread: run systemctl enable/disable."""
         try:
             subprocess.run(
                 ["systemctl", "--user", action, "panelwhale.service"],
@@ -485,20 +530,16 @@ class SettingsWindow(Gtk.Window):
             log.warning("Failed to %s autostart: %s", action, e)
 
     def _verify_and_update_status(self, cfg: Config) -> None:
-        """Hit the APIs with the new credentials and update status labels."""
+        """Hit the APIs with the new credentials in background threads,
+        updating status labels via GLib.idle_add when results arrive."""
         # Balance verification
         if cfg.api_key:
-            try:
-                temp_api = DeepSeekAPI(cfg.api_key)
-                balance = temp_api.get_balance()
-                sym = balance.symbol
-                self._status_balance.set_markup(
-                    f'<span foreground="#1a73e8">✅ Balance: {sym}{balance.total_balance:.2f}</span>'
-                )
-            except APIError as e:
-                self._status_balance.set_markup(
-                    f'<span foreground="red">❌ Balance API: {e}</span>'
-                )
+            self._status_balance.set_markup(
+                '<span foreground="#888">⏳ Verifying balance…</span>'
+            )
+            threading.Thread(
+                target=self._verify_balance_worker, args=(cfg.api_key,), daemon=True
+            ).start()
         else:
             self._status_balance.set_markup(
                 '<span foreground="#888">⚠ No API key configured</span>'
@@ -506,34 +547,55 @@ class SettingsWindow(Gtk.Window):
 
         # Usage verification
         if cfg.usage_token:
-            try:
-                from datetime import datetime
-                from monitor.usage_cache import save_usage as cache_save
-                temp_usage = UsageAPI(cfg.usage_token)
-                now = datetime.now()
-                monthly = temp_usage.get_monthly_usage(now.month, now.year)
-                cache_save(monthly)
-                total_hit = sum(
-                    m.cache_hit_tokens for m in monthly.models.values()
-                )
-                total_miss = sum(
-                    m.cache_miss_tokens for m in monthly.models.values()
-                )
-                denom = total_hit + total_miss
-                hit_pct = round((total_hit / denom * 100) if denom > 0 else 0, 1)
-                sym = _currency_symbol()
-                self._status_usage.set_markup(
-                    f'<span foreground="#00897b">✅ Usage: {sym}{monthly.total_cost:.2f} '
-                    f"MTD ({hit_pct}% cache hit)</span>"
-                )
-            except UsageAPIError as e:
-                self._status_usage.set_markup(
-                    f'<span foreground="red">❌ Usage API: {e}</span>'
-                )
+            self._status_usage.set_markup(
+                '<span foreground="#888">⏳ Verifying usage data…</span>'
+            )
+            threading.Thread(
+                target=self._verify_usage_worker, args=(cfg.usage_token,), daemon=True
+            ).start()
         else:
             self._status_usage.set_markup(
                 '<span foreground="#888">⚠ No usage token configured</span>'
             )
+
+    def _verify_balance_worker(self, api_key: str) -> None:
+        """Background thread: verify balance API key."""
+        try:
+            temp_api = DeepSeekAPI(api_key)
+            balance = temp_api.get_balance()
+            sym = balance.symbol
+            markup = (
+                f'<span foreground="#1a73e8">✅ Balance: {sym}{balance.total_balance:.2f}</span>'
+            )
+        except APIError as e:
+            markup = f'<span foreground="red">❌ Balance API: {e}</span>'
+        GLib.idle_add(self._status_balance.set_markup, markup)
+
+    def _verify_usage_worker(self, usage_token: str) -> None:
+        """Background thread: verify usage token."""
+        try:
+            from datetime import datetime
+            from monitor.usage_cache import save_usage as cache_save
+            temp_usage = UsageAPI(usage_token)
+            now = datetime.now()
+            monthly = temp_usage.get_monthly_usage(now.month, now.year)
+            cache_save(monthly)
+            total_hit = sum(
+                m.cache_hit_tokens for m in monthly.models.values()
+            )
+            total_miss = sum(
+                m.cache_miss_tokens for m in monthly.models.values()
+            )
+            denom = total_hit + total_miss
+            hit_pct = round((total_hit / denom * 100) if denom > 0 else 0, 1)
+            sym = load_currency_symbol()
+            markup = (
+                f'<span foreground="#00897b">✅ Usage: {sym}{monthly.total_cost:.2f} '
+                f"MTD ({hit_pct}% cache hit)</span>"
+            )
+        except UsageAPIError as e:
+            markup = f'<span foreground="red">❌ Usage API: {e}</span>'
+        GLib.idle_add(self._status_usage.set_markup, markup)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -548,19 +610,6 @@ class SettingsWindow(Gtk.Window):
         frame.set_label_widget(label)
         frame.set_shadow_type(Gtk.ShadowType.NONE)
         return frame
-
-
-def _currency_symbol() -> str:
-    """Read cached currency code, return symbol. Defaults to ¥."""
-    import json
-    cache = os.path.join(get_data_root(), "currency")
-    mapping = {"CNY": "¥", "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
-    try:
-        with open(cache, "r") as f:
-            code = f.read().strip()
-        return mapping.get(code, code)
-    except FileNotFoundError:
-        return "¥"
 
 
 # ------------------------------------------------------------------

@@ -3,11 +3,13 @@ import json
 import time
 import bisect
 import shutil
+import threading
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from monitor.api import BalanceInfo
 from monitor.config import get_data_root
+from monitor.currency import save_currency
 
 
 LOCAL_TZ = datetime.now(timezone.utc).astimezone().tzinfo
@@ -17,43 +19,6 @@ _LOGS_DIR = os.path.join(_DATA_ROOT, "logs")
 
 # Retention: keep raw session logs for 30 days; daily summaries live 365 days
 _LOG_RETENTION_DAYS = 30
-
-
-# ------------------------------------------------------------------
-# Log-file helpers
-# ------------------------------------------------------------------
-
-# Currency cache file — written by store.add() so the report generator
-# can pick up the correct symbol (¥ / $ / € / …).
-_CURRENCY_FILE = os.path.join(_DATA_ROOT, "currency")
-
-# Mapping from ISO currency code to symbol (mirrors api.py)
-_CURRENCY_MAP = {
-    "CNY": "¥",
-    "USD": "$",
-    "EUR": "€",
-    "GBP": "£",
-    "JPY": "¥",
-}
-
-
-def _save_currency(currency_code: str) -> None:
-    """Write the currency code to a tiny cache file."""
-    try:
-        with open(_CURRENCY_FILE, "w") as f:
-            f.write(currency_code.strip() or "CNY")
-    except OSError:
-        pass
-
-
-def _load_currency_symbol() -> str:
-    """Read the cached currency code and return its symbol. Defaults to ¥."""
-    try:
-        with open(_CURRENCY_FILE, "r") as f:
-            code = f.read().strip()
-        return _CURRENCY_MAP.get(code, code)
-    except FileNotFoundError:
-        return "¥"
 
 
 def _ensure_dirs() -> None:
@@ -119,6 +84,7 @@ class BalanceStore:
 
     def __init__(self):
         _ensure_dirs()
+        self._lock = threading.RLock()
         self._session_records: list[BalanceRecord] = []
         self._session_consumption: float = 0.0
         self._last_balance: Optional[float] = None
@@ -132,6 +98,10 @@ class BalanceStore:
 
         # In-memory entries (for writing to log at end)
         self._log_entries: list[dict] = []
+
+        # Periodic intermediate flush: write the log every N add() calls
+        # so an unclean shutdown loses at most ~1 hour of data.
+        self._adds_since_flush: int = 0
 
     # ------------------------------------------------------------------
     # Session lifecycle
@@ -151,36 +121,42 @@ class BalanceStore:
 
     def end_session(self, balance: BalanceInfo) -> None:
         """Call on shutdown.  Record final consumption and write SUM."""
-        if self._last_balance is None:
-            # No records at all this session — nothing to write
-            return
+        with self._lock:
+            if self._last_balance is None:
+                # No records at all this session — nothing to write
+                return
 
-        now = time.time()
-        consumption = max(0.0, self._last_balance - balance.total_balance)
-        self._session_consumption += consumption
-        self._last_balance = balance.total_balance
-        self._last_ts = now
+            now = time.time()
+            consumption = max(0.0, self._last_balance - balance.total_balance)
+            self._session_consumption += consumption
+            self._last_balance = balance.total_balance
+            self._last_ts = now
 
-        # Append final entry
-        self._log_entries.append({
-            "ts": datetime.fromtimestamp(now, tz=LOCAL_TZ).isoformat(timespec="seconds"),
-            "consumption": round(consumption, 6),
-            "balance": balance.total_balance,
-        })
+            # Append final entry
+            self._log_entries.append({
+                "ts": datetime.fromtimestamp(now, tz=LOCAL_TZ).isoformat(timespec="seconds"),
+                "consumption": round(consumption, 6),
+                "balance": balance.total_balance,
+            })
 
-        # Also add to in-memory records for UI consistency
-        self._session_records.append(
-            BalanceRecord(
-                timestamp=now,
-                total=balance.total_balance,
-                granted=balance.granted_balance,
-                topped_up=balance.topped_up_balance,
+            # Also add to in-memory records for UI consistency
+            self._session_records.append(
+                BalanceRecord(
+                    timestamp=now,
+                    total=balance.total_balance,
+                    granted=balance.granted_balance,
+                    topped_up=balance.topped_up_balance,
+                )
             )
-        )
 
-        self._write_log(final=True)
+            self._write_log(final=True)
 
-        # Rebuild today's daily summary so the final consumption is captured
+        # Aggregate today's raw logs into the daily summary so the final
+        # consumption is captured.  This is the authoritative rebuild — at
+        # shutdown we have the complete picture.  start_session() will also
+        # call this, but it is cheap (only scans today's log files) and is
+        # needed for crash-recovery; the double call on a clean restart is
+        # acceptable given the small number of today-files.
         from monitor.report import DailySummaryStore
         DailySummaryStore.aggregate_today_from_logs()
 
@@ -191,9 +167,10 @@ class BalanceStore:
         down during shutdown) but we still need to preserve what we've
         recorded so far.
         """
-        if self._log_path is None or not self._log_entries:
-            return
-        self._write_log(final=True)
+        with self._lock:
+            if self._log_path is None or not self._log_entries:
+                return
+            self._write_log(final=True)
 
     # ------------------------------------------------------------------
     # Periodic update
@@ -201,48 +178,55 @@ class BalanceStore:
 
     def add(self, balance: BalanceInfo) -> None:
         """Record a new balance snapshot (called every poll interval)."""
-        now = time.time()
-        total = balance.total_balance
+        with self._lock:
+            now = time.time()
+            total = balance.total_balance
 
-        # Calculate consumption since last record
-        if self._last_balance is not None:
-            consumption = max(0.0, self._last_balance - total)
-        else:
-            consumption = 0.0
+            # Calculate consumption since last record
+            if self._last_balance is not None:
+                consumption = max(0.0, self._last_balance - total)
+            else:
+                consumption = 0.0
 
-        self._session_consumption += consumption
-        self._last_balance = total
-        self._last_ts = now
+            self._session_consumption += consumption
+            self._last_balance = total
+            self._last_ts = now
 
-        # Persist the currency symbol so the report generator can use it
-        _save_currency(balance.currency)
+            # Persist the currency symbol so the report generator can use it
+            save_currency(balance.currency)
 
-        # In-memory
-        self._session_records.append(
-            BalanceRecord(
-                timestamp=now,
-                total=total,
-                granted=balance.granted_balance,
-                topped_up=balance.topped_up_balance,
+            # In-memory
+            self._session_records.append(
+                BalanceRecord(
+                    timestamp=now,
+                    total=total,
+                    granted=balance.granted_balance,
+                    topped_up=balance.topped_up_balance,
+                )
             )
-        )
 
-        # Log entry
-        self._log_entries.append({
-            "ts": datetime.fromtimestamp(now, tz=LOCAL_TZ).isoformat(timespec="seconds"),
-            "consumption": round(consumption, 6),
-            "balance": total,
-        })
+            # Log entry
+            self._log_entries.append({
+                "ts": datetime.fromtimestamp(now, tz=LOCAL_TZ).isoformat(timespec="seconds"),
+                "consumption": round(consumption, 6),
+                "balance": total,
+            })
 
-        # Write incrementally (overwrite file each time — small enough)
-        self._write_log(final=False)
+            # Periodic intermediate flush: write the log every 12 add() calls
+            # (~1 hour at 5-minute poll interval) so an unclean shutdown loses
+            # at most ~1 hour of data instead of the entire session.
+            self._adds_since_flush += 1
+            if self._adds_since_flush >= 12:
+                self._write_log(intermediate=True)
+                self._adds_since_flush = 0
 
     # ------------------------------------------------------------------
     # Queries
     # ------------------------------------------------------------------
 
     def current(self) -> Optional[BalanceRecord]:
-        return self._session_records[-1] if self._session_records else None
+        with self._lock:
+            return self._session_records[-1] if self._session_records else None
 
     def consumption_since(self, minutes: int) -> Optional[float]:
         """Consumption in last N minutes from current-session data.
@@ -250,29 +234,32 @@ class BalanceStore:
         Best-effort: if the oldest session record is newer than N minutes
         ago, use that oldest record as the baseline anyway.
         """
-        if not self._session_records:
-            return None
+        with self._lock:
+            if not self._session_records:
+                return None
 
-        target = time.time() - minutes * 60
-        old = self._find_nearest(target)
-        if old is None:
-            return None
+            target = time.time() - minutes * 60
+            old = self._find_nearest(target)
+            if old is None:
+                return None
 
-        latest = self._session_records[-1]
-        delta = old.total - latest.total
-        return max(0.0, delta)
+            latest = self._session_records[-1]
+            delta = old.total - latest.total
+            return max(0.0, delta)
 
     def today_consumption(self) -> float:
         """Total consumption today = sum from previous sessions (logs)
         plus consumption accumulated in the current session so far."""
-        return round(self.today_from_logs + self._session_consumption, 6)
+        with self._lock:
+            return round(self.today_from_logs + self._session_consumption, 6)
 
     def latest_update_time(self) -> Optional[str]:
-        rec = self.current()
-        if rec is None:
-            return None
-        dt = datetime.fromtimestamp(rec.timestamp, tz=LOCAL_TZ)
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            rec = self.current()
+            if rec is None:
+                return None
+            dt = datetime.fromtimestamp(rec.timestamp, tz=LOCAL_TZ)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
 
     # ------------------------------------------------------------------
     # Internal: log scanning
@@ -316,11 +303,19 @@ class BalanceStore:
         self._log_entries = []
         self._session_start = start_iso
 
-    def _write_log(self, final: bool) -> None:
-        """Write the log file. If final=True, include sum_consumption."""
+    def _write_log(self, final: bool = False, intermediate: bool = False) -> None:
+        """Write the session log file.
+
+        *final=True*   — shutdown: include session_end and sum_consumption.
+        *intermediate=True* — periodic flush: write entries only, no summary.
+        Neither flag set — caller error; return without writing.
+        """
         if not self._log_path:
             return
-        data = {
+        if not final and not intermediate:
+            return  # no-op: nothing was requested
+
+        data: dict = {
             "session_start": self._session_start,
             "entries": self._log_entries,
         }

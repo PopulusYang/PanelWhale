@@ -59,6 +59,7 @@ class PanelWhaleIndicator extends PanelMenu.Button {
         this._lastAlert = 'normal';
         this._lastStatus = null;
         this._initialized = false;
+        this._destroying = false;
         this._spinnerIdx = 0;
         this._balanceTimerId = 0;
         this._spinnerTimerId = 0;
@@ -236,16 +237,20 @@ class PanelWhaleIndicator extends PanelMenu.Button {
             return;
         }
 
-        try {
-            let [ok, contents] = file.load_contents(null);
-            if (!ok) return;
+        // Use async I/O to avoid blocking the GNOME Shell compositor.
+        // The callback fires on the main thread once the read completes.
+        file.load_contents_async(null, (src, res) => {
+            try {
+                let [ok, contents] = src.load_contents_finish(res);
+                if (!ok || this._destroying) return;
 
-            let decoder = new TextDecoder('utf-8');
-            let data = JSON.parse(decoder.decode(contents));
-            this._updateUI(data);
-        } catch (e) {
-            log(`[PanelWhale] Error reading status: ${e.message}`);
-        }
+                let decoder = new TextDecoder('utf-8');
+                let data = JSON.parse(decoder.decode(contents));
+                this._updateUI(data);
+            } catch (e) {
+                log(`[PanelWhale] Error reading status: ${e.message}`);
+            }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -373,6 +378,10 @@ class PanelWhaleIndicator extends PanelMenu.Button {
         if (!this._settings.get_boolean('animation-enabled'))
             return;
 
+        // Guard against stale callbacks after destroy()
+        if (this._destroying)
+            return;
+
         // Gentle whale swimming animation — three smooth phases:
         //   1. Float up a little while tilting right  (ease-out: coast to peak)
         //   2. Sway down to the opposite side while tilting left
@@ -390,12 +399,16 @@ class PanelWhaleIndicator extends PanelMenu.Button {
             duration: 300,
             mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
             onComplete: () => {
+                if (this._destroying)
+                    return;
                 this._icon.ease({
                     translation_y: 6,
                     rotation_angle_z: -6,
                     duration: 350,
                     mode: Clutter.AnimationMode.EASE_IN_OUT_CUBIC,
                     onComplete: () => {
+                        if (this._destroying)
+                            return;
                         this._icon.ease({
                             translation_y: 0,
                             rotation_angle_z: 0,
@@ -422,6 +435,8 @@ class PanelWhaleIndicator extends PanelMenu.Button {
     }
 
     _fadeIn() {
+        if (this._destroying)
+            return;
         this._box.opacity = 0;
         this._box.ease({
             opacity: 255,
@@ -609,7 +624,17 @@ class PanelWhaleIndicator extends PanelMenu.Button {
     // -----------------------------------------------------------------------
 
     destroy() {
+        // Signal callbacks to bail out before touching freed actors
+        this._destroying = true;
+
         this._stopSpinner();
+
+        // Cancel all ongoing Clutter transitions so no onComplete
+        // callbacks fire after the actors are destroyed.
+        if (this._icon)
+            this._icon.remove_all_transitions();
+        if (this._label)
+            this._label.remove_all_transitions();
 
         if (this._timeoutSourceId) {
             GLib.source_remove(this._timeoutSourceId);

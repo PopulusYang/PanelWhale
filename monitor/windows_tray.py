@@ -139,6 +139,12 @@ class WindowsTrayIndicator:
         self._last_manual_refresh: float = 0.0
         self._last_balance: Optional[BalanceInfo] = None
 
+        # Serialise balance poll / UI-refresh so threads don't race on
+        # shared state (_store, _tray, _last_balance).  Usage polls use
+        # a separate lock — they touch disjoint state.
+        self._poll_lock = threading.Lock()
+        self._usage_lock = threading.Lock()
+
         # ---- Build tray icon ----
         self._tray = pystray.Icon(
             "panelwhale",
@@ -154,7 +160,9 @@ class WindowsTrayIndicator:
         if self._usage_api is not None:
             self._schedule_usage_poll()
 
-        # Run initial poll in background so the tray shows up immediately
+        # Run initial poll in background so the tray shows up immediately.
+        # The lock serialises the initial poll with the timer callbacks so
+        # they never step on each other.
         threading.Thread(target=self._do_poll, daemon=True).start()
         if self._usage_api is not None:
             threading.Thread(target=self._do_usage_poll, daemon=True).start()
@@ -257,6 +265,8 @@ class WindowsTrayIndicator:
     # ------------------------------------------------------------------
 
     def _schedule_balance_poll(self) -> None:
+        if self._balance_timer is not None:
+            self._balance_timer.cancel()
         self._balance_timer = threading.Timer(
             self._config.poll_interval_seconds, self._on_balance_timer,
         )
@@ -264,6 +274,8 @@ class WindowsTrayIndicator:
         self._balance_timer.start()
 
     def _schedule_usage_poll(self) -> None:
+        if self._usage_timer is not None:
+            self._usage_timer.cancel()
         self._usage_timer = threading.Timer(
             self._config.usage_poll_interval_seconds, self._on_usage_timer,
         )
@@ -281,6 +293,10 @@ class WindowsTrayIndicator:
             self._schedule_usage_poll()
 
     def _do_poll(self) -> None:
+        with self._poll_lock:
+            self._do_poll_locked()
+
+    def _do_poll_locked(self) -> None:
         try:
             balance = self._api.get_balance()
         except APIError as e:
@@ -292,9 +308,13 @@ class WindowsTrayIndicator:
         self._refresh_display(balance)
 
     def _do_usage_poll(self) -> None:
+        with self._usage_lock:
+            self._do_usage_poll_locked()
+
+    def _do_usage_poll_locked(self) -> None:
         from datetime import datetime
         from monitor.usage_api import UsageAPIError
-        from monitor.usage_cache import save_usage, load_usage
+        from monitor.usage_cache import save_usage
 
         try:
             now = datetime.now()
@@ -331,6 +351,7 @@ class WindowsTrayIndicator:
         if now - self._last_manual_refresh < 15:
             return
         self._last_manual_refresh = now
+        # Run in background thread; _do_poll serialises via the lock
         threading.Thread(target=self._do_poll, daemon=True).start()
         if self._usage_api is not None:
             threading.Thread(target=self._do_usage_poll, daemon=True).start()
